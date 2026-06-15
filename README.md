@@ -58,7 +58,19 @@ Current implementation details:
 
 ## Install
 
-As a global auto-discovered extension:
+Install from GitHub as a Pi package:
+
+```bash
+pi install git:github.com/pxwg/pi-extension-math-markdown-renderer
+```
+
+Or try it for one run without adding it to settings:
+
+```bash
+pi -e git:github.com/pxwg/pi-extension-math-markdown-renderer
+```
+
+For local development, place the checkout in a global auto-discovered extension directory:
 
 ```bash
 mkdir -p ~/.pi/agent/extensions
@@ -113,3 +125,7 @@ PI_MATH_STATUS=0                 hide visible footer status; hidden redraw pokes
 - Very tall inline formulas can still be constrained by terminal cell height.
 - Typst's tight auto-sized PNG boxes can clip extreme ascenders/descenders at the edges; transparent padding may be added later if desired.
 - The renderer uses a guarded monkey patch until Pi exposes a first-class Markdown render hook for assistant/user messages.
+
+## License
+
+MIT © pxwg

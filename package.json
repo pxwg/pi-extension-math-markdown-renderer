@@ -1,8 +1,9 @@
 {
   "name": "pi-extension-math-markdown-renderer",
   "version": "0.1.0",
-  "private": true,
   "description": "Render Markdown math in Pi's TUI with Typst, MiTeX, and Kitty graphics.",
+  "license": "MIT",
+  "author": "pxwg",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -12,6 +13,14 @@
     "mitex",
     "kitty-graphics"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pxwg/pi-extension-math-markdown-renderer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pxwg/pi-extension-math-markdown-renderer/issues"
+  },
+  "homepage": "https://github.com/pxwg/pi-extension-math-markdown-renderer#readme",
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
