@@ -1,0 +1,25 @@
+{
+  "name": "pi-extension-math-markdown-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Render Markdown math in Pi's TUI with Typst, MiTeX, and Kitty graphics.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "markdown",
+    "math",
+    "typst",
+    "mitex",
+    "kitty-graphics"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "./assets/pi-extension-math-markdown-renderer-demo.png"
+  }
+}
