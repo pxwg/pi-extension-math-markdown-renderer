@@ -1,6 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, getCellDimensions, Markdown } from "@earendil-works/pi-tui";
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -13,11 +12,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { promisify } from "node:util";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 
-const execFileP = promisify(execFile);
 const PATCH_KEY = Symbol.for("pi-extension:math-markdown-renderer");
+const CACHE_FORMAT_VERSION = "mathjax-4-resvg-2-v2-cell-grid";
 const PLACEHOLDER = "\u{10EEEE}";
 const DIACRITICS = [
 	"\u{305}",
@@ -265,7 +264,7 @@ interface FormulaArtifact {
 	path: string;
 	widthPx: number;
 	heightPx: number;
-	compileMs?: number;
+	renderMs?: number;
 }
 
 interface UploadSpec {
@@ -282,11 +281,34 @@ interface TransformResult {
 	uploads: Map<number, UploadSpec>;
 }
 
+interface RenderMetrics {
+	emPx: number;
+	paddingPx: number;
+	cellWidthPx: number;
+	cellHeightPx: number;
+	containerWidthPx: number;
+	maxWidthPx: number;
+	maxHeightPx: number;
+}
+
 interface RenderJob {
 	key: string;
 	span: Pick<MathSpan, "raw" | "content" | "kind" | "delimiter">;
 	color: string;
-	ppi: number;
+	metrics: RenderMetrics;
+}
+
+interface MathJaxRenderRequest extends RenderMetrics {
+	content: string;
+	kind: MathKind;
+	color: string;
+}
+
+interface MathJaxRenderResult {
+	png: Buffer;
+	widthPx: number;
+	heightPx: number;
+	renderMs: number;
 }
 
 interface PrewarmResult {
@@ -304,11 +326,13 @@ interface SpanRenderPlan {
 }
 
 interface RendererConfig {
-	typstCommand: string;
-	mitexPackage: string;
 	cacheDir: string;
-	baselinePt: number;
-	compileTimeoutMs: number;
+	renderTimeoutMs: number;
+	fixedEmPx: number;
+	emScale: number;
+	blockScale: number;
+	paddingPx: number;
+	maxFormulaLength: number;
 	concurrency: number;
 	maxMemoryEntries: number;
 	maxDiskEntries: number;
@@ -323,11 +347,99 @@ interface RendererConfig {
 	warmupFormulas: number;
 }
 
+class MathJaxWorkerClient {
+	private worker?: Worker;
+	private nextId = 1;
+	private pending = new Map<number, {
+		resolve: (result: MathJaxRenderResult) => void;
+		reject: (error: Error) => void;
+		timer: NodeJS.Timeout;
+	}>();
+
+	status(): "running" | "stopped" {
+		return this.worker ? "running" : "stopped";
+	}
+
+	async render(request: MathJaxRenderRequest, timeoutMs: number): Promise<MathJaxRenderResult> {
+		const worker = this.ensureWorker();
+		const id = this.nextId++;
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.stop(new Error(`MathJax worker timed out after ${timeoutMs}ms`));
+			}, timeoutMs);
+			this.pending.set(id, { resolve, reject, timer });
+			try {
+				worker.postMessage({ type: "render", id, ...request });
+			} catch (error) {
+				clearTimeout(timer);
+				this.pending.delete(id);
+				reject(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+	}
+
+	shutdown(): void {
+		this.stop(new Error("MathJax worker shut down"));
+	}
+
+	private ensureWorker(): Worker {
+		if (this.worker) return this.worker;
+		const worker = new Worker(new URL("./mathjax-worker.mjs", import.meta.url), { execArgv: [] });
+		this.worker = worker;
+		worker.on("message", (message: any) => {
+			if (message?.type !== "result" && message?.type !== "error") return;
+			const pending = this.pending.get(message.id);
+			if (!pending) return;
+			clearTimeout(pending.timer);
+			this.pending.delete(message.id);
+			if (message.type === "error") {
+				pending.reject(new Error(message.error || "MathJax worker failed"));
+				return;
+			}
+			pending.resolve({
+				png: Buffer.from(message.png),
+				widthPx: Number(message.widthPx),
+				heightPx: Number(message.heightPx),
+				renderMs: Number(message.renderMs),
+			});
+		});
+		worker.on("error", (error) => this.failWorker(worker, error));
+		worker.on("exit", (code) => {
+			if (this.worker === worker) {
+				this.failWorker(worker, new Error(`MathJax worker exited with code ${code}`));
+			}
+		});
+		return worker;
+	}
+
+	private failWorker(worker: Worker, error: Error): void {
+		if (this.worker !== worker) return;
+		this.worker = undefined;
+		this.rejectAll(error);
+	}
+
+	private stop(error: Error): void {
+		const worker = this.worker;
+		this.worker = undefined;
+		this.rejectAll(error);
+		if (worker) void worker.terminate();
+	}
+
+	private rejectAll(error: Error): void {
+		for (const pending of this.pending.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(error);
+		}
+		this.pending.clear();
+	}
+}
+
 interface SharedState {
 	enabled: boolean;
 	rendererMode: RendererMode;
 	theme?: Theme;
 	ctx?: ExtensionContext;
+	worker?: MathJaxWorkerClient;
 	cache: Map<string, FormulaArtifact>;
 	errors: Map<string, { error: string; time: number }>;
 	idByKey: Map<string, number>;
@@ -345,12 +457,15 @@ interface SharedState {
 }
 
 const DEFAULT_CONFIG: RendererConfig = {
-	typstCommand: process.env.PI_MATH_TYPST || "typst",
-	mitexPackage: process.env.PI_MATH_MITEX_PACKAGE || "@preview/mitex:0.2.7",
 	cacheDir: process.env.PI_MATH_CACHE_DIR || join(homedir(), ".pi", "agent", "cache", "math-markdown-renderer"),
-	baselinePt: numberFromEnv("PI_MATH_BASELINE_PT", 11),
-	compileTimeoutMs: numberFromEnv("PI_MATH_COMPILE_TIMEOUT_MS", 5000),
-	concurrency: numberFromEnv("PI_MATH_CONCURRENCY", 2),
+	renderTimeoutMs: numberFromEnv("PI_MATH_RENDER_TIMEOUT_MS", 5000),
+	fixedEmPx: numberFromEnv("PI_MATH_EM_PX", 0),
+	emScale: numberFromEnv("PI_MATH_EM_SCALE", 0.8),
+	blockScale: numberFromEnv("PI_MATH_BLOCK_SCALE", 1.25),
+	paddingPx: numberFromEnv("PI_MATH_PADDING_PX", 1),
+	maxFormulaLength: Math.min(numberFromEnv("PI_MATH_MAX_FORMULA_LENGTH", 64 * 1024), 64 * 1024),
+	// One persistent MathJax document is intentionally serialized in its worker.
+	concurrency: 1,
 	maxMemoryEntries: numberFromEnv("PI_MATH_MEMORY_ENTRIES", 256),
 	maxDiskEntries: numberFromEnv("PI_MATH_DISK_ENTRIES", 512),
 	maxWidthCells: numberFromEnv("PI_MATH_MAX_WIDTH_CELLS", 120),
@@ -386,8 +501,20 @@ function numberFromEnv(name: string, fallback: number): number {
 	return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function isKittyImageCapable(): boolean {
+function isKittyGraphicsCapable(): boolean {
+	// pi-tui reports Kitty, Ghostty, WezTerm, and Warp as `images: "kitty"`
+	// because they all implement the Kitty graphics protocol.
 	return getCapabilities().images === "kitty";
+}
+
+function terminalName(): string {
+	const termProgram = process.env.TERM_PROGRAM?.toLowerCase() ?? "";
+	const term = process.env.TERM?.toLowerCase() ?? "";
+	if (termProgram === "ghostty" || term.includes("ghostty") || process.env.GHOSTTY_RESOURCES_DIR) return "ghostty";
+	if (process.env.KITTY_WINDOW_ID || termProgram === "kitty") return "kitty";
+	if (process.env.WEZTERM_PANE || termProgram === "wezterm") return "wezterm";
+	if (termProgram === "warpterminal" || process.env.WARP_SESSION_ID) return "warp";
+	return "kitty-compatible";
 }
 
 function looksLikeMathMarkdown(text: string): boolean {
@@ -396,10 +523,6 @@ function looksLikeMathMarkdown(text: string): boolean {
 
 function hashText(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
-}
-
-function typstStringLiteral(value: string): string {
-	return JSON.stringify(value);
 }
 
 function normalizeHexColor(hex: string): string {
@@ -465,26 +588,42 @@ function currentTextColor(s: SharedState): string {
 	return normalizeHexColor(s.config.fallbackColor);
 }
 
-function renderPpi(s: SharedState): number {
-	const explicit = Number(process.env.PI_MATH_PPI || "");
-	if (Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+function renderMetrics(s: SharedState, kind: MathKind): RenderMetrics {
 	const cell = getCellDimensions();
-	return Math.max(72, Math.floor((cell.heightPx * 72) / s.config.baselinePt));
+	const inlineEmPx = s.config.fixedEmPx > 0
+		? s.config.fixedEmPx
+		: Math.max(8, cell.heightPx * s.config.emScale);
+	const emPx = inlineEmPx * (kind === "block" ? s.config.blockScale : 1);
+	const maxRows = kind === "inline" ? s.config.maxInlineRows : s.config.maxBlockRows;
+	return {
+		emPx: Math.round(emPx * 1000) / 1000,
+		paddingPx: s.config.paddingPx,
+		cellWidthPx: cell.widthPx,
+		cellHeightPx: cell.heightPx,
+		containerWidthPx: Math.max(1, Math.ceil(s.config.maxWidthCells * cell.widthPx)),
+		maxWidthPx: Math.max(1, Math.ceil(s.config.maxWidthCells * cell.widthPx)),
+		maxHeightPx: Math.max(1, Math.ceil(maxRows * cell.heightPx)),
+	};
 }
 
-function formulaKey(span: Pick<MathSpan, "content" | "kind">, color: string, ppi: number, s: SharedState): string {
-	return hashText([span.kind, span.content, color, ppi, s.config.baselinePt, s.config.mitexPackage].join("\0"));
-}
-
-function buildTypstSource(span: Pick<MathSpan, "content" | "kind">, color: string, s: SharedState): string {
-	const command = span.kind === "block" ? "mitex" : "mi";
-	return [
-		`#import "${s.config.mitexPackage}": mitex, mi`,
-		`#set page(width: auto, height: auto, margin: (x: 0pt, y: 0pt), fill: none)`,
-		`#set text(fill: rgb("${color}"), size: ${s.config.baselinePt}pt, top-edge: "ascender", bottom-edge: "descender")`,
-		`#${command}(${typstStringLiteral(span.content)})`,
-		"",
-	].join("\n");
+function formulaKey(
+	span: Pick<MathSpan, "content" | "kind">,
+	color: string,
+	metrics: RenderMetrics,
+): string {
+	return hashText([
+		CACHE_FORMAT_VERSION,
+		span.kind,
+		span.content,
+		color,
+		metrics.emPx,
+		metrics.paddingPx,
+		metrics.cellWidthPx,
+		metrics.cellHeightPx,
+		metrics.containerWidthPx,
+		metrics.maxWidthPx,
+		metrics.maxHeightPx,
+	].join("\0"));
 }
 
 function parsePngDimensions(path: string): { widthPx: number; heightPx: number } | undefined {
@@ -498,9 +637,9 @@ function parsePngDimensions(path: string): { widthPx: number; heightPx: number }
 	}
 }
 
-function cachePaths(key: string, s: SharedState): { dir: string; typPath: string; pngPath: string } {
+function cachePaths(key: string, s: SharedState): { dir: string; pngPath: string } {
 	const dir = join(s.config.cacheDir, key.slice(0, 2));
-	return { dir, typPath: join(dir, `${key}.typ`), pngPath: join(dir, `${key}.png`) };
+	return { dir, pngPath: join(dir, `${key}.png`) };
 }
 
 function touchPath(path: string): void {
@@ -557,34 +696,46 @@ function getDiskArtifact(key: string, s: SharedState): FormulaArtifact | undefin
 }
 
 async function renderFormulaAsync(job: RenderJob, s: SharedState): Promise<FormulaArtifact | undefined> {
-	const { dir, typPath, pngPath } = cachePaths(job.key, s);
+	const { dir, pngPath } = cachePaths(job.key, s);
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(typPath, buildTypstSource(job.span, job.color, s), "utf8");
-	const started = Date.now();
 	try {
-		await execFileP(s.config.typstCommand, ["compile", "--ppi", String(job.ppi), typPath, pngPath], {
-			cwd: dir,
-			timeout: s.config.compileTimeoutMs,
-			maxBuffer: 256 * 1024,
-		});
-	} catch (error: any) {
-		const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
-		const message = stderr || (error instanceof Error ? error.message : String(error));
-		s.lastError = message;
-		s.errors.set(job.key, { error: message, time: Date.now() });
+		if (job.span.content.length > s.config.maxFormulaLength) {
+			throw new Error(`formula exceeds PI_MATH_MAX_FORMULA_LENGTH (${s.config.maxFormulaLength})`);
+		}
+		const worker = s.worker ??= new MathJaxWorkerClient();
+		const rendered = await worker.render({
+			content: job.span.content,
+			kind: job.span.kind,
+			color: job.color,
+			...job.metrics,
+		}, s.config.renderTimeoutMs);
+		writeFileSync(pngPath, rendered.png);
+		const dims = parsePngDimensions(pngPath);
+		if (!dims) throw new Error(`MathJax/resvg did not produce a readable PNG for ${job.span.raw.slice(0, 60)}`);
+		const artifact = {
+			key: job.key,
+			id: allocateStableImageId(job.key, s),
+			path: pngPath,
+			...dims,
+			renderMs: rendered.renderMs,
+		};
+		s.errors.delete(job.key);
+		s.lastError = undefined;
+		touchPath(pngPath);
+		return rememberArtifact(s, artifact);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (!(message === "MathJax worker shut down" && !s.ctx)) {
+			s.lastError = message;
+			s.errors.set(job.key, { error: message, time: Date.now() });
+		}
+		try {
+			rmSync(pngPath, { force: true });
+		} catch {
+			// Best effort only.
+		}
 		return undefined;
 	}
-	const dims = parsePngDimensions(pngPath);
-	if (!dims) {
-		const message = `typst did not produce a readable PNG for ${job.span.raw.slice(0, 60)}`;
-		s.lastError = message;
-		s.errors.set(job.key, { error: message, time: Date.now() });
-		return undefined;
-	}
-	const artifact = { key: job.key, id: allocateStableImageId(job.key, s), path: pngPath, ...dims, compileMs: Date.now() - started };
-	s.errors.delete(job.key);
-	touchPath(pngPath);
-	return rememberArtifact(s, artifact);
 }
 
 function walkFiles(dir: string, out: string[]): void {
@@ -607,6 +758,15 @@ function cleanupDiskCache(s: SharedState, force = false): void {
 	s.lastCleanupAt = now;
 	const files: string[] = [];
 	walkFiles(s.config.cacheDir, files);
+	for (const file of files) {
+		if (!file.endsWith(".png")) {
+			try {
+				rmSync(file, { force: true });
+			} catch {
+				// Best effort.
+			}
+		}
+	}
 	const pngs = files
 		.filter((path) => path.endsWith(".png"))
 		.map((path) => {
@@ -621,7 +781,6 @@ function cleanupDiskCache(s: SharedState, force = false): void {
 	for (const stale of pngs.slice(s.config.maxDiskEntries)) {
 		try {
 			rmSync(stale.path, { force: true });
-			rmSync(stale.path.replace(/\.png$/, ".typ"), { force: true });
 		} catch {
 			// Best effort.
 		}
@@ -673,7 +832,13 @@ function pokeUi(s: SharedState): void {
 	}
 }
 
-function enqueueRender(span: MathSpan, key: string, color: string, ppi: number, s: SharedState): boolean {
+function enqueueRender(
+	span: MathSpan,
+	key: string,
+	color: string,
+	metrics: RenderMetrics,
+	s: SharedState,
+): boolean {
 	const recentError = s.errors.get(key);
 	if (recentError && Date.now() - recentError.time < 10_000) return false;
 	if (s.pendingKeys.has(key) || getMemoryArtifact(key, s) || getDiskArtifact(key, s)) return false;
@@ -682,7 +847,7 @@ function enqueueRender(span: MathSpan, key: string, color: string, ppi: number, 
 		key,
 		span: { raw: span.raw, content: span.content, kind: span.kind, delimiter: span.delimiter },
 		color,
-		ppi,
+		metrics,
 	});
 	scheduleUiPoke(s);
 	void pumpQueue(s);
@@ -708,9 +873,9 @@ async function pumpQueue(s: SharedState): Promise<void> {
 
 function resolveFormulaArtifact(span: MathSpan, s: SharedState): FormulaArtifact | undefined {
 	const color = currentTextColor(s);
-	const ppi = renderPpi(s);
-	const key = formulaKey(span, color, ppi, s);
-	return getMemoryArtifact(key, s) || getDiskArtifact(key, s) || (enqueueRender(span, key, color, ppi, s), undefined);
+	const metrics = renderMetrics(s, span.kind);
+	const key = formulaKey(span, color, metrics);
+	return getMemoryArtifact(key, s) || getDiskArtifact(key, s) || (enqueueRender(span, key, color, metrics, s), undefined);
 }
 
 function isEscaped(line: string, idx: number): boolean {
@@ -1007,17 +1172,17 @@ function prewarmMarkdownText(text: string, s: SharedState, maxSpans = Number.POS
 	}
 	if (spans.length === 0) return result;
 	const color = currentTextColor(s);
-	const ppi = renderPpi(s);
 	for (const span of spans) {
 		if (result.spans >= maxSpans) break;
 		result.spans++;
-		const key = formulaKey(span, color, ppi, s);
+		const metrics = renderMetrics(s, span.kind);
+		const key = formulaKey(span, color, metrics);
 		if (getMemoryArtifact(key, s) || getDiskArtifact(key, s)) {
 			result.ready++;
 			continue;
 		}
 		const recentError = s.errors.get(key);
-		if (enqueueRender(span, key, color, ppi, s)) {
+		if (enqueueRender(span, key, color, metrics, s)) {
 			result.enqueued++;
 			result.pending++;
 		} else if (s.pendingKeys.has(key)) {
@@ -1129,8 +1294,23 @@ function kittyPlacement(spec: UploadSpec): string {
 }
 
 function kittyUpload(spec: UploadSpec): string {
-	const encodedPath = Buffer.from(spec.path).toString("base64");
-	return kittyEscape(`q=2,f=100,t=t,i=${spec.id};${encodedPath}`) + kittyPlacement(spec);
+	// Use direct, chunked transmission instead of t=t (temporary-file transfer).
+	// Ghostty deliberately restricts file transfer for security and may reject
+	// arbitrary cache paths, while direct transmission is supported by both
+	// Kitty and Ghostty. a=t uploads without creating an unwanted placement;
+	// kittyPlacement() below creates the unicode-placeholder placement.
+	const encoded = readFileSync(spec.path).toString("base64");
+	const chunkSize = 4096;
+	let output = "";
+	for (let offset = 0; offset < encoded.length; offset += chunkSize) {
+		const chunk = encoded.slice(offset, offset + chunkSize);
+		const more = offset + chunkSize < encoded.length ? 1 : 0;
+		const params = offset === 0
+			? `q=2,a=t,f=100,t=d,i=${spec.id},m=${more}`
+			: `q=2,m=${more}`;
+		output += kittyEscape(`${params};${chunk}`);
+	}
+	return output + kittyPlacement(spec);
 }
 
 function mathReplacementFromArtifact(
@@ -1158,18 +1338,18 @@ function mathReplacement(span: MathSpan, contentWidth: number, s: SharedState): 
 
 function planSpanRendering(spans: MathSpan[], s: SharedState): { plans: SpanRenderPlan[]; pending: number } {
 	const color = currentTextColor(s);
-	const ppi = renderPpi(s);
 	const plans: SpanRenderPlan[] = [];
 	let pending = 0;
 	for (const span of spans) {
-		const key = formulaKey(span, color, ppi, s);
+		const metrics = renderMetrics(s, span.kind);
+		const key = formulaKey(span, color, metrics);
 		const artifact = getMemoryArtifact(key, s) || getDiskArtifact(key, s);
 		if (artifact) {
 			plans.push({ span, artifact });
 			continue;
 		}
 		const recentError = s.errors.get(key);
-		const enqueued = enqueueRender(span, key, color, ppi, s);
+		const enqueued = enqueueRender(span, key, color, metrics, s);
 		if (enqueued || s.pendingKeys.has(key)) {
 			pending++;
 			plans.push({ span });
@@ -1238,7 +1418,7 @@ function splitEmbeddedNewlines(lines: string[]): string[] {
 }
 
 function renderWithMath(instance: any, width: number, originalRender: (this: any, width: number) => string[], s: SharedState): string[] {
-	if (!s.enabled || !isKittyImageCapable()) return originalRender.call(instance, width);
+	if (!s.enabled || !isKittyGraphicsCapable()) return originalRender.call(instance, width);
 	const originalText = instance.text;
 	if (typeof originalText !== "string" || !looksLikeMathMarkdown(originalText)) return originalRender.call(instance, width);
 	if (s.markdownInstances.size > 512) s.markdownInstances.clear();
@@ -1284,12 +1464,16 @@ function installMarkdownPatch(s: SharedState): void {
 function statusText(s: SharedState): string {
 	const caps = getCapabilities();
 	const color = currentTextColor(s);
+	const inlineMetrics = renderMetrics(s, "inline");
+	const blockMetrics = renderMetrics(s, "block");
 	return [
 		`math-render: ${s.enabled ? "on" : "off"}`,
 		`renderer: ${s.rendererMode}`,
-		`terminal images: ${caps.images ?? "none"}`,
-		`typst: ${s.config.typstCommand}`,
-		`mitex: ${s.config.mitexPackage}`,
+		`backend: MathJax 4 + resvg 2 (${s.worker?.status() ?? "stopped"})`,
+		`terminal images: ${caps.images ?? "none"}${caps.images === "kitty" ? ` (${terminalName()})` : ""}`,
+		`formula em (inline/block): ${inlineMetrics.emPx}px/${blockMetrics.emPx}px`,
+		`cell/padding: ${inlineMetrics.cellWidthPx}x${inlineMetrics.cellHeightPx}px/${inlineMetrics.paddingPx}px`,
+		`render timeout: ${s.config.renderTimeoutMs}ms`,
 		`queue/running: ${s.queue.length}/${s.running}`,
 		`memory cache: ${s.cache.size}/${s.config.maxMemoryEntries}`,
 		`disk cache max: ${s.config.maxDiskEntries}`,
@@ -1316,10 +1500,10 @@ async function warmup(s: SharedState, ctx?: ExtensionContext): Promise<PrewarmRe
 		delimiter: "warmup",
 	};
 	const color = currentTextColor(s);
-	const ppi = renderPpi(s);
-	const key = formulaKey(sample, color, ppi, s);
+	const metrics = renderMetrics(s, sample.kind);
+	const key = formulaKey(sample, color, metrics);
 	const existing = getMemoryArtifact(key, s) || getDiskArtifact(key, s);
-	const artifact = existing || (await renderFormulaAsync({ key, span: sample, color, ppi }, s));
+	const artifact = existing || (await renderFormulaAsync({ key, span: sample, color, metrics }, s));
 	result.sampleReady = Boolean(artifact);
 	if (ctx) addPrewarmResult(result, prewarmCurrentBranch(ctx, s));
 	result.queueIdle = await waitForQueueIdle(s, s.config.warmupTimeoutMs);
@@ -1340,6 +1524,10 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		state.ctx = undefined;
+		for (const job of state.queue) state.pendingKeys.delete(job.key);
+		state.queue.length = 0;
+		state.worker?.shutdown();
+		state.worker = undefined;
 		if (state.pokeTimer) clearTimeout(state.pokeTimer);
 		if (state.clearStatusTimer) clearTimeout(state.clearStatusTimer);
 		state.pokeTimer = undefined;
@@ -1349,14 +1537,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		state.ctx = ctx;
 		if (ctx.mode === "tui") state.theme = ctx.ui.theme;
-		if (!state.enabled || !isKittyImageCapable()) return;
+		if (!state.enabled || !isKittyGraphicsCapable()) return;
 		const result = prewarmMessage((event as any).message, state);
 		if (result.spans > 0) state.lastPrewarm = { ...result, time: Date.now(), source: "message_end" };
 		if (result.enqueued > 0 || result.pending > 0) scheduleUiPoke(state);
 	});
 
 	pi.registerCommand("math-render", {
-		description: "Toggle/status for async Typst+MiTeX markdown math image rendering",
+		description: "Toggle/status for async MathJax+resvg markdown math image rendering",
 		handler: async (args, ctx) => {
 			state.ctx = ctx;
 			if (ctx.mode === "tui") state.theme = ctx.ui.theme;
