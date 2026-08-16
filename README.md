@@ -50,7 +50,10 @@ Current implementation details:
 - transparent edge padding to avoid clipped antialiasing
 - all-or-source rendering by default, so one cached formula does not render alone while siblings are still rendering
 - optional partial rendering with `PI_MATH_PARTIAL=1`
-- in-memory LRU cache plus disk cache cleanup
+- in-memory LRU cache retains upload bytes, so disk pruning cannot invalidate an active render
+- completed Markdown render results are reused until text, width, theme, or terminal metrics change
+- atomic disk-cache writes and cross-process-safe temporary-file cleanup
+- automatic recreation of Kitty's cache directory if the OS purges it while Kitty remains open
 - message-end and `/math-render warmup` prewarming
 - centered block formulas after Markdown layout
 - guarded `Markdown.prototype.render` adapter because Pi currently exposes `registerMessageRenderer()` only for custom messages, not a public assistant/user Markdown renderer hook
@@ -131,6 +134,7 @@ PI_MATH_MAX_BLOCK_ROWS=24
 PI_MATH_FONT_FILES=/path/a:/path/b  Unicode fallback fonts (`;` on Windows)
 PI_MATH_FONT_FAMILY=Font Name       optional resvg default family
 PI_MATH_STATUS=0                 hide visible footer status; hidden redraw pokes remain
+KITTY_CACHE_DIRECTORY=/path         optional Kitty cache override; recreated before image uploads
 ```
 
 ## Known trade-offs

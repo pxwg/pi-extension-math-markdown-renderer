@@ -1,6 +1,6 @@
 {
   "name": "pi-extension-math-markdown-renderer",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Render Markdown math in Pi's TUI with MathJax, resvg, and Kitty/Ghostty graphics.",
   "license": "MIT",
   "author": "pxwg",
@@ -25,6 +25,12 @@
   "homepage": "https://github.com/pxwg/pi-extension-math-markdown-renderer#readme",
   "files": [
     "index.ts",
+    "cache-io.mjs",
+    "cache-io.d.mts",
+    "kitty-cache.mjs",
+    "kitty-cache.d.mts",
+    "render-cache.mjs",
+    "render-cache.d.mts",
     "mathjax-worker.mjs",
     "README.md",
     "LICENSE",

@@ -2,18 +2,22 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { getCapabilities, getCellDimensions, Markdown } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
-	existsSync,
-	mkdirSync,
 	readdirSync,
-	readFileSync,
 	rmSync,
 	statSync,
 	utimesSync,
-	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
+import {
+	isAbandonedAtomicCacheTemp,
+	isAtomicCacheTemp,
+	readPngFile,
+	writePngFileAtomic,
+} from "./cache-io.mjs";
+import { ensureKittyCacheDirectory } from "./kitty-cache.mjs";
+import { StableRenderCache } from "./render-cache.mjs";
 
 const PATCH_KEY = Symbol.for("pi-extension:math-markdown-renderer");
 const CACHE_FORMAT_VERSION = "mathjax-4-resvg-2-v2-cell-grid";
@@ -261,7 +265,7 @@ interface ShieldRange {
 interface FormulaArtifact {
 	key: string;
 	id: number;
-	path: string;
+	png: Buffer;
 	widthPx: number;
 	heightPx: number;
 	renderMs?: number;
@@ -269,7 +273,7 @@ interface FormulaArtifact {
 
 interface UploadSpec {
 	id: number;
-	path: string;
+	png: Buffer;
 	cols: number;
 	rows: number;
 	leftPad?: number;
@@ -277,6 +281,7 @@ interface UploadSpec {
 
 interface TransformResult {
 	changed: boolean;
+	complete: boolean;
 	text: string;
 	uploads: Map<number, UploadSpec>;
 }
@@ -441,6 +446,7 @@ interface SharedState {
 	ctx?: ExtensionContext;
 	worker?: MathJaxWorkerClient;
 	cache: Map<string, FormulaArtifact>;
+	renderCache: StableRenderCache;
 	errors: Map<string, { error: string; time: number }>;
 	idByKey: Map<string, number>;
 	keyById: Map<number, string>;
@@ -452,6 +458,9 @@ interface SharedState {
 	lastCleanupAt: number;
 	lastError?: string;
 	lastPrewarm?: PrewarmResult & { time: number; source: string };
+	lastKittyCacheCheckAt: number;
+	kittyCacheDir?: string;
+	kittyCacheError?: string;
 	markdownInstances: Set<any>;
 	config: RendererConfig;
 }
@@ -483,6 +492,7 @@ const state: SharedState = {
 	enabled: process.env.PI_MATH_RENDER !== "0",
 	rendererMode: "disabled",
 	cache: new Map(),
+	renderCache: new StableRenderCache(),
 	errors: new Map(),
 	idByKey: new Map(),
 	keyById: new Map(),
@@ -490,6 +500,7 @@ const state: SharedState = {
 	pendingKeys: new Set(),
 	running: 0,
 	lastCleanupAt: 0,
+	lastKittyCacheCheckAt: 0,
 	markdownInstances: new Set(),
 	config: DEFAULT_CONFIG,
 };
@@ -515,6 +526,16 @@ function terminalName(): string {
 	if (process.env.WEZTERM_PANE || termProgram === "wezterm") return "wezterm";
 	if (termProgram === "warpterminal" || process.env.WARP_SESSION_ID) return "warp";
 	return "kitty-compatible";
+}
+
+function ensureKittyGraphicsCache(s: SharedState, force = false): void {
+	if (terminalName() !== "kitty") return;
+	const now = Date.now();
+	if (!force && now - s.lastKittyCacheCheckAt < 1000) return;
+	s.lastKittyCacheCheckAt = now;
+	const result = ensureKittyCacheDirectory();
+	s.kittyCacheDir = result.path;
+	s.kittyCacheError = result.error;
 }
 
 function looksLikeMathMarkdown(text: string): boolean {
@@ -571,7 +592,8 @@ function rgbToHex(rgb: [number, number, number]): string {
 }
 
 function currentTextColor(s: SharedState): string {
-	const theme = s.theme as (Theme & { getFgAnsi?: (color: string) => string }) | undefined;
+	const activeTheme = s.ctx?.mode === "tui" ? s.ctx.ui.theme : s.theme;
+	const theme = activeTheme as (Theme & { getFgAnsi?: (color: string) => string }) | undefined;
 	try {
 		const ansi = theme?.getFgAnsi?.("text");
 		if (ansi) {
@@ -606,6 +628,24 @@ function renderMetrics(s: SharedState, kind: MathKind): RenderMetrics {
 	};
 }
 
+function renderEnvironmentKey(s: SharedState, paddingX: number): string {
+	const inline = renderMetrics(s, "inline");
+	const block = renderMetrics(s, "block");
+	return [
+		currentTextColor(s),
+		paddingX,
+		inline.emPx,
+		block.emPx,
+		inline.paddingPx,
+		inline.cellWidthPx,
+		inline.cellHeightPx,
+		inline.containerWidthPx,
+		inline.maxWidthPx,
+		inline.maxHeightPx,
+		block.maxHeightPx,
+	].join("\0");
+}
+
 function formulaKey(
 	span: Pick<MathSpan, "content" | "kind">,
 	color: string,
@@ -624,17 +664,6 @@ function formulaKey(
 		metrics.maxWidthPx,
 		metrics.maxHeightPx,
 	].join("\0"));
-}
-
-function parsePngDimensions(path: string): { widthPx: number; heightPx: number } | undefined {
-	try {
-		const buf = readFileSync(path);
-		if (buf.length < 24) return undefined;
-		if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return undefined;
-		return { widthPx: buf.readUInt32BE(16), heightPx: buf.readUInt32BE(20) };
-	} catch {
-		return undefined;
-	}
 }
 
 function cachePaths(key: string, s: SharedState): { dir: string; pngPath: string } {
@@ -688,16 +717,15 @@ function getMemoryArtifact(key: string, s: SharedState): FormulaArtifact | undef
 
 function getDiskArtifact(key: string, s: SharedState): FormulaArtifact | undefined {
 	const { pngPath } = cachePaths(key, s);
-	const dims = existsSync(pngPath) ? parsePngDimensions(pngPath) : undefined;
-	if (!dims) return undefined;
+	const cached = readPngFile(pngPath);
+	if (!cached) return undefined;
 	touchPath(pngPath);
-	const artifact = { key, id: allocateStableImageId(key, s), path: pngPath, ...dims };
+	const artifact = { key, id: allocateStableImageId(key, s), ...cached };
 	return rememberArtifact(s, artifact);
 }
 
 async function renderFormulaAsync(job: RenderJob, s: SharedState): Promise<FormulaArtifact | undefined> {
-	const { dir, pngPath } = cachePaths(job.key, s);
-	mkdirSync(dir, { recursive: true });
+	const { pngPath } = cachePaths(job.key, s);
 	try {
 		if (job.span.content.length > s.config.maxFormulaLength) {
 			throw new Error(`formula exceeds PI_MATH_MAX_FORMULA_LENGTH (${s.config.maxFormulaLength})`);
@@ -709,14 +737,13 @@ async function renderFormulaAsync(job: RenderJob, s: SharedState): Promise<Formu
 			color: job.color,
 			...job.metrics,
 		}, s.config.renderTimeoutMs);
-		writeFileSync(pngPath, rendered.png);
-		const dims = parsePngDimensions(pngPath);
-		if (!dims) throw new Error(`MathJax/resvg did not produce a readable PNG for ${job.span.raw.slice(0, 60)}`);
+		writePngFileAtomic(pngPath, rendered.png);
 		const artifact = {
 			key: job.key,
 			id: allocateStableImageId(job.key, s),
-			path: pngPath,
-			...dims,
+			png: rendered.png,
+			widthPx: rendered.widthPx,
+			heightPx: rendered.heightPx,
 			renderMs: rendered.renderMs,
 		};
 		s.errors.delete(job.key);
@@ -759,12 +786,15 @@ function cleanupDiskCache(s: SharedState, force = false): void {
 	const files: string[] = [];
 	walkFiles(s.config.cacheDir, files);
 	for (const file of files) {
-		if (!file.endsWith(".png")) {
-			try {
-				rmSync(file, { force: true });
-			} catch {
-				// Best effort.
-			}
+		if (file.endsWith(".png")) continue;
+		// Another Pi process may be between the write and rename steps of an
+		// atomic cache update. Only remove our temporary files after they have
+		// been abandoned; unrelated cache debris can still be pruned at once.
+		if (isAtomicCacheTemp(file) && !isAbandonedAtomicCacheTemp(file, now)) continue;
+		try {
+			rmSync(file, { force: true });
+		} catch {
+			// Best effort.
 		}
 	}
 	const pngs = files
@@ -1299,7 +1329,7 @@ function kittyUpload(spec: UploadSpec): string {
 	// arbitrary cache paths, while direct transmission is supported by both
 	// Kitty and Ghostty. a=t uploads without creating an unwanted placement;
 	// kittyPlacement() below creates the unicode-placeholder placement.
-	const encoded = readFileSync(spec.path).toString("base64");
+	const encoded = spec.png.toString("base64");
 	const chunkSize = 4096;
 	let output = "";
 	for (let offset = 0; offset < encoded.length; offset += chunkSize) {
@@ -1322,7 +1352,7 @@ function mathReplacementFromArtifact(
 	const size = cellSize(artifact, span.kind, contentWidth, s);
 	const lines: string[] = [];
 	const leftPad = span.kind === "block" ? Math.max(0, Math.floor((contentWidth - size.cols) / 2)) : 0;
-	const upload = { id: artifact.id, path: artifact.path, cols: size.cols, rows: size.rows, leftPad };
+	const upload = { id: artifact.id, png: artifact.png, cols: size.cols, rows: size.rows, leftPad };
 	const marker = span.kind === "block" || size.rows > 1 ? kittyPlacement(upload) : "";
 	for (let row = 1; row <= size.rows; row++) lines.push(marker + placeholderLine(artifact.id, size.cols, row));
 	if (span.kind === "block" || size.rows > 1) {
@@ -1365,9 +1395,12 @@ function planSpanRendering(spans: MathSpan[], s: SharedState): { plans: SpanRend
 
 function transformMarkdown(text: string, contentWidth: number, s: SharedState): TransformResult {
 	const spans = collectMathSpans(text);
-	if (spans.length === 0) return { changed: false, text, uploads: new Map() };
+	if (spans.length === 0) return { changed: false, complete: true, text, uploads: new Map() };
 	const { plans, pending } = planSpanRendering(spans, s);
-	if (pending > 0 && !s.config.partialRender) return { changed: false, text, uploads: new Map() };
+	const complete = plans.every((plan) => Boolean(plan.artifact));
+	if (pending > 0 && !s.config.partialRender) {
+		return { changed: false, complete: false, text, uploads: new Map() };
+	}
 	const uploads = new Map<number, UploadSpec>();
 	let out = "";
 	let last = 0;
@@ -1386,7 +1419,7 @@ function transformMarkdown(text: string, contentWidth: number, s: SharedState): 
 		last = span.end;
 	}
 	out += text.slice(last);
-	return { changed, text: out, uploads };
+	return { changed, complete, text: out, uploads };
 }
 
 function applyUploads(lines: string[], uploads: Map<number, UploadSpec>): string[] {
@@ -1421,9 +1454,13 @@ function renderWithMath(instance: any, width: number, originalRender: (this: any
 	if (!s.enabled || !isKittyGraphicsCapable()) return originalRender.call(instance, width);
 	const originalText = instance.text;
 	if (typeof originalText !== "string" || !looksLikeMathMarkdown(originalText)) return originalRender.call(instance, width);
+	ensureKittyGraphicsCache(s);
 	if (s.markdownInstances.size > 512) s.markdownInstances.clear();
 	s.markdownInstances.add(instance);
 	const paddingX = typeof instance.paddingX === "number" ? instance.paddingX : 0;
+	const environmentKey = renderEnvironmentKey(s, paddingX);
+	const cached = s.renderCache.get(instance, originalText, width, environmentKey);
+	if (cached) return cached;
 	const contentWidth = Math.max(1, width - paddingX * 2);
 	let transformed: TransformResult;
 	try {
@@ -1441,28 +1478,60 @@ function renderWithMath(instance: any, width: number, originalRender: (this: any
 	} finally {
 		instance.text = originalText;
 	}
-	return applyUploads(rendered, transformed.uploads);
+	try {
+		const output = applyUploads(rendered, transformed.uploads);
+		if (transformed.complete && Array.isArray(instance.cachedLines)) {
+			s.renderCache.set(instance, {
+				originalText,
+				transformedText: transformed.text,
+				width,
+				environmentKey,
+				markdownLines: instance.cachedLines,
+				lines: output,
+			});
+		}
+		return output;
+	} catch (error) {
+		// This adapter patches a core TUI render method, so no extension-side
+		// upload failure should be allowed to terminate Pi. Fall back to the raw
+		// Markdown source if a future graphics encoder ever throws here.
+		s.lastError = error instanceof Error ? error.message : String(error);
+		return originalRender.call(instance, width);
+	}
 }
 
 function installMarkdownPatch(s: SharedState): void {
 	const globalObject = globalThis as any;
 	const current = globalObject[PATCH_KEY];
-	if (current?.installed) {
+	if (current?.installed && current.dynamicAdapter) {
 		current.state = s;
+		current.renderWithMath = renderWithMath;
 		s.rendererMode = "markdown-prototype-patch";
 		return;
 	}
-	const originalRender = Markdown.prototype.render;
-	Markdown.prototype.render = function patchedMarkdownRender(this: any, width: number): string[] {
-		const shared = ((globalThis as any)[PATCH_KEY]?.state ?? s) as SharedState;
-		return renderWithMath(this, width, originalRender, shared);
+
+	// Upgrade the original static adapter in place on the first reload after
+	// this version. The dynamic indirection lets future /reload calls replace
+	// extension logic instead of leaving the first-loaded closure active.
+	const originalRender = current?.originalRender ?? Markdown.prototype.render;
+	const record = {
+		installed: true,
+		dynamicAdapter: true,
+		originalRender,
+		renderWithMath,
+		state: s,
 	};
-	globalObject[PATCH_KEY] = { installed: true, originalRender, state: s };
+	Markdown.prototype.render = function patchedMarkdownRender(this: any, width: number): string[] {
+		const active = (globalThis as any)[PATCH_KEY] ?? record;
+		return active.renderWithMath(this, width, active.originalRender, active.state);
+	};
+	globalObject[PATCH_KEY] = record;
 	s.rendererMode = "markdown-prototype-patch";
 }
 
 function statusText(s: SharedState): string {
 	const caps = getCapabilities();
+	if (terminalName() === "kitty") ensureKittyGraphicsCache(s, true);
 	const color = currentTextColor(s);
 	const inlineMetrics = renderMetrics(s, "inline");
 	const blockMetrics = renderMetrics(s, "block");
@@ -1471,6 +1540,9 @@ function statusText(s: SharedState): string {
 		`renderer: ${s.rendererMode}`,
 		`backend: MathJax 4 + resvg 2 (${s.worker?.status() ?? "stopped"})`,
 		`terminal images: ${caps.images ?? "none"}${caps.images === "kitty" ? ` (${terminalName()})` : ""}`,
+		terminalName() === "kitty"
+			? `kitty cache dir: ${s.kittyCacheDir ?? "unknown"}${s.kittyCacheError ? ` (error: ${s.kittyCacheError})` : " (ready)"}`
+			: undefined,
 		`formula em (inline/block): ${inlineMetrics.emPx}px/${blockMetrics.emPx}px`,
 		`cell/padding: ${inlineMetrics.cellWidthPx}x${inlineMetrics.cellHeightPx}px/${inlineMetrics.paddingPx}px`,
 		`render timeout: ${s.config.renderTimeoutMs}ms`,
@@ -1520,6 +1592,7 @@ export default function (pi: ExtensionAPI) {
 		state.enabled = process.env.PI_MATH_RENDER !== "0";
 		state.ctx = ctx;
 		if (ctx.mode === "tui") state.theme = ctx.ui.theme;
+		ensureKittyGraphicsCache(state, true);
 	});
 
 	pi.on("session_shutdown", () => {
@@ -1562,6 +1635,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (arg === "clear") {
 				state.cache.clear();
+				state.renderCache.clear();
 				state.errors.clear();
 				state.lastError = undefined;
 				ctx.ui.notify("Cleared in-memory math render cache", "info");
